@@ -547,7 +547,7 @@ Module.register("MMM-AVStock", {
             this.log(payload);
             var symbol = payload.quotes.price.symbol;
             this.stocks[symbol]["quotes"] = this.formatQuotes(payload.quotes);
-            this.stocks[symbol]["hist"] = this.formatOHLC(payload.historical);
+            this.stocks[symbol]["hist"] = this.formatOHLC(payload);
             this.updateData(this.config.mode);
             if (!this.loaded) { 
                 this.loaded = true;
@@ -589,8 +589,30 @@ Module.register("MMM-AVStock", {
     
     formatOHLC: function(stock) {
         this.log(stock);
-        var series = stock.quotes.sort(function (a,b) { return a[0] - b[0] })//.slice(stock.quotes.length - this.config.chartDays);
-        var stockIndex = this.config.symbols.indexOf(stock.meta.symbol);
+        
+        // Safety check: ensure historical data exists and is not empty string
+        if (!stock.historical || stock.historical === "") {
+            console.error("No historical data found in stock object");
+            return { ohlc: [], quotes: [], volume: [] };
+        }
+        
+        if (!stock.historical.quotes) {
+            console.error("No quotes found in historical data");
+            return { ohlc: [], quotes: [], volume: [] };
+        }
+        
+        if (!Array.isArray(stock.historical.quotes) || stock.historical.quotes.length === 0) {
+            console.error("Historical quotes is empty or not an array");
+            return { ohlc: [], quotes: [], volume: [] };
+        }
+        
+        // Use the correct data path from the API response
+        var series = stock.historical.quotes.sort(function (a,b) { 
+            return new Date(a.date).getTime() - new Date(b.date).getTime();
+        });
+        
+        var symbol = stock.historical.meta ? stock.historical.meta.symbol : 'UNKNOWN';
+        var stockIndex = this.config.symbols.indexOf(symbol);
         var pPrice = this.config.purchasePrice[stockIndex] || 0;
         var values = {
             ohlc: [],
@@ -598,22 +620,36 @@ Module.register("MMM-AVStock", {
             volume: []
         };
         for (var i = 0; i < series.length; i++) {
+            // Skip data points with null OHLC values (weekends/holidays)
+            if (series[i].open === null || series[i].high === null || 
+                series[i].low === null || series[i].close === null) {
+                continue;
+            }
+            
+            // Convert the date to timestamp
+            var timestamp = new Date(series[i].date).getTime();
+            
             values.ohlc.push([
-                parseInt(moment(series[i].date).format("x")), // the date
+                timestamp, // the date as timestamp
                 parseFloat(series[i].open), // open
                 parseFloat(series[i].high), // high
                 parseFloat(series[i].low), // low
                 parseFloat(series[i].close) // close
             ]);
             values.quotes.push([
-                parseInt(moment(series[i].date).format("x")), // the date
+                timestamp, // the date as timestamp
                 parseFloat(series[i].close) // close
             ])
-            values.volume.push([
-                parseInt(moment(series[i].date).format("x")), // the date
-                parseInt(series[i].volume) // the volume
-            ]);
+            
+            // Only add volume if it's not null
+            if (series[i].volume !== null) {
+                values.volume.push([
+                    timestamp, // the date as timestamp
+                    parseInt(series[i].volume) // the volume
+                ]);
+            }
         }
+        
         this.log(values);
         //values.ohlc.sort(function (a,b) { return a[0] - b[0] });
         return values
