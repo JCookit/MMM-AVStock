@@ -8,7 +8,7 @@ Module.register("MMM-AVStock", {
         height: 400,
         direction: 'row',
         classes: 'xsmall',
-        callInterval: 1000*2*60,
+        callInterval: 1000*5*60, // Changed from 2 minutes to 5 minutes to avoid rate limiting
         mode : "table",                  // "table", "ticker", "grid", "series"
         tickerDuration: 20,
         chartDays: 30,
