@@ -1,4 +1,5 @@
-const yfinance2 = require('yahoo-finance2').default;
+const YahooFinance = require('yahoo-finance2').default;
+const yfinance2 = new YahooFinance({ suppressNotices: ['yahooSurvey', 'ripHistorical'] });
 const moment = require('moment');
 
 var NodeHelper = require("node_helper")
@@ -40,8 +41,8 @@ module.exports = NodeHelper.create({
             
             // Add delay between requests to avoid rate limiting
             if (i > 0) {
-                this.log("Waiting 3 seconds to avoid rate limiting...");
-                await this.delay(3000);
+                this.log("Waiting 0.5 seconds to avoid rate limiting...");
+                await this.delay(500);
             }
             
             try {
@@ -66,17 +67,25 @@ module.exports = NodeHelper.create({
 			};
             
             // Add small delay between quote and historical calls
-            await this.delay(1000);
+            await this.delay(500);
             
             try {
-				stock.historical = await yfinance2._chart(cfg.symbols[i], {period1: moment().subtract(cfg.chartDays, 'days').format('YYYY-MM-DD')});
+				stock.historical = await yfinance2.chart(cfg.symbols[i], {
+                    period1: moment().subtract(cfg.chartDays, 'days').toDate(),
+                    period2: new Date(),
+                    interval: '1d'
+                });
             } catch (error) {
                 if (error.message.includes('429') || error.message.includes('Too Many Requests')) {
                     console.warn(`Rate limited for ${cfg.symbols[i]} historical data, waiting 10 seconds...`);
                     await this.delay(10000);
                     // Retry once
                     try {
-                        stock.historical = await yfinance2._chart(cfg.symbols[i], {period1: moment().subtract(cfg.chartDays, 'days').format('YYYY-MM-DD')});
+                        stock.historical = await yfinance2.chart(cfg.symbols[i], {
+                            period1: moment().subtract(cfg.chartDays, 'days').toDate(),
+                            period2: new Date(),
+                            interval: '1d'
+                        });
                         this.log(`Retry successful for ${cfg.symbols[i]} historical data`);
                     } catch (retryError) {
                         stock.historical = "";
