@@ -1,5 +1,5 @@
 # MMM-AVStock
-MagicMirror module for displaying stock price using the Alphavantage API.
+MagicMirror module for displaying stock price using the Yahoo Finance API.
 
 
 ## Screenshot

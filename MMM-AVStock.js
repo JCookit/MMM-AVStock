@@ -1,6 +1,5 @@
 Module.register("MMM-AVStock", {
     defaults: {
-        apiKey : "",
         timeFormat: "DD-MM HH:mm",
         symbols : ["AAPL", "GOOGL", "TSLA"],
         alias: [],

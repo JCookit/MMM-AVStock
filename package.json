@@ -1,14 +1,14 @@
 {
   "name": "MMM-AVStock",
   "version": "1.1.0",
-  "description": "MagicMirror Module for displaying financial stock data with Alphavantage API",
+  "description": "MagicMirror Module for displaying financial stock data with Yahoo Finance API",
   "main": "MMM-AVStock.js",
   "repository": "https://github.com/eouia/MMM-AVStock",
   "keywords": [
     "magic mirror",
     "module",
     "stock",
-    "alphavantage"
+    "yahoo finance"
   ],
   "author": "eouia",
   "license": "MIT",
@@ -16,7 +16,6 @@
     "url": "https://github.com/eouia/MMM-AVStock/issues"
   },
   "dependencies": {
-    "alphavantage": "^2.4.1",
     "moment": "^2.29.4",
     "yahoo-finance2": "^3.11.2"
   }
