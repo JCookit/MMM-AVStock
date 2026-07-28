@@ -51,11 +51,12 @@ Module.register("MMM-AVStock", {
         chartjsVersion: "3.9.1",
         chartjsFinancialVersion: "0.2.1",
         chartjsAdapterMomentVersion: "1.0.1",
+        chartDependencyLoadTimeout: 15000,
+        chartDependencyRetryDelays: [15000, 30000, 60000, 300000],
         volumeChartPercent: 25, // Percentage of chart height for volume (bottom)
     },
 
-    getScripts: function() {
-        // Load chart.js from CDN (exactly like MMM-WeatherChart)
+    getChartScriptUrls: function() {
         let chartjsFileName = "chart.min.js";
         if (Number(this.config.chartjsVersion.split(".")[0]) < 3) {
             chartjsFileName = "Chart.min.js";
@@ -74,6 +75,11 @@ Module.register("MMM-AVStock", {
         ];
     },
 
+    getScripts: function() {
+        // MagicMirror will try the normal path first; runtime checks below make failures recoverable.
+        return this.getChartScriptUrls();
+    },
+
     getStyles: function() {
         return [
             "MMM-AVStock.css",
@@ -87,10 +93,21 @@ Module.register("MMM-AVStock", {
         this.chartChanger = null; // Chart rotation interval
         this.chartCount = 0; // Current chart index
         this.isVisible = true; // Track module visibility
+        this.chartDepsReady = false;
+        this.chartDepsLoading = false;
+        this.chartDepsRetryTimer = null;
+        this.chartDepsRetryAttempt = 0;
+        this.forceChartDependencyReload = false;
+        this.lastRefreshHadError = false;
+        this.lastRefreshCompletedAt = null;
         for (var i = 0; i < this.config.symbols.length; i++) {
             this.stocks[this.config.symbols[i]] = {
                 quotes: {},
-                hist: {}
+                hist: {},
+                quoteError: null,
+                histError: null,
+                quoteUpdatedAt: null,
+                histUpdatedAt: null
             };
         };
         this.log(this.stocks);
@@ -104,13 +121,7 @@ Module.register("MMM-AVStock", {
     notificationReceived: function(noti, payload) {
         if (noti == "DOM_OBJECTS_CREATED") {
             this.log(this.name + " initializing...")
-            
-            // Register Chart.js financial charts if available
-            if (typeof Chart !== 'undefined' && Chart.register) {
-                // Note: Financial chart registration should happen automatically with chartjs-chart-financial
-                // If manual registration is needed, it would be done here
-                this.log("Chart.js loaded successfully");
-            }
+            this.ensureChartDependencies();
             
             this.sendSocketNotification("GET_STOCKDATA", this.config);
             var self = this;
@@ -130,6 +141,7 @@ Module.register("MMM-AVStock", {
 
     resume: function() {
         this.log(this.name + " is resumed");
+        this.ensureChartDependencies();
         if (this.isVisible) {
             this.resumeChartChanger();
         }
@@ -147,6 +159,7 @@ Module.register("MMM-AVStock", {
         
         // Update the current chart if data is loaded
         if (this.loaded && this.config.showChart && this.config.symbols.length > 0) {
+            this.ensureChartDependencies();
             this.updateChart(this.config.symbols[this.chartCount]);
         }
         this.resumeChartChanger();
@@ -211,6 +224,130 @@ Module.register("MMM-AVStock", {
         }
     },
 
+    hasChartDependencies: function() {
+        if (!this.config.showChart || typeof Chart === "undefined") {
+            return false;
+        }
+
+        if (this.config.chartType === "line") {
+            return true;
+        }
+
+        try {
+            return !!(Chart.registry && Chart.registry.getController(this.getChartJSType()));
+        } catch (e) {
+            return false;
+        }
+    },
+
+    ensureChartDependencies: function() {
+        if (!this.config.showChart) {
+            return Promise.resolve(true);
+        }
+
+        if (this.hasChartDependencies() && !this.forceChartDependencyReload) {
+            if (!this.chartDepsReady) {
+                console.log("[MMM-AVStock] chart_dependency_load_ok");
+            }
+            this.chartDepsReady = true;
+            this.chartDepsRetryAttempt = 0;
+            return Promise.resolve(true);
+        }
+
+        this.chartDepsReady = false;
+
+        if (this.chartDepsLoading) {
+            return Promise.resolve(false);
+        }
+
+        this.chartDepsLoading = true;
+        console.warn("[MMM-AVStock] chart_dependency_load_start");
+
+        return this.loadChartScripts()
+            .then(() => {
+                this.chartDepsLoading = false;
+                this.chartDepsReady = this.hasChartDependencies();
+                if (!this.chartDepsReady) {
+                    throw new Error("Chart.js scripts loaded but required chart support is unavailable.");
+                }
+
+                this.forceChartDependencyReload = false;
+                this.chartDepsRetryAttempt = 0;
+                console.log("[MMM-AVStock] chart_dependency_load_ok");
+                if (this.loaded && this.config.symbols.length > 0) {
+                    this.updateChart(this.config.symbols[this.chartCount]);
+                }
+                return true;
+            })
+            .catch((error) => {
+                this.chartDepsLoading = false;
+                this.chartDepsReady = false;
+                console.error("[MMM-AVStock] chart_dependency_load_failed: " + error.message);
+                this.scheduleChartDependencyRetry();
+                return false;
+            });
+    },
+
+    loadChartScripts: function() {
+        var urls = this.getChartScriptUrls();
+        var chain = Promise.resolve();
+        urls.forEach((url) => {
+            chain = chain.then(() => this.loadScriptWithTimeout(url));
+        });
+        return chain;
+    },
+
+    loadScriptWithTimeout: function(url) {
+        return new Promise((resolve, reject) => {
+            var script = document.createElement("script");
+            var done = false;
+            var separator = url.indexOf("?") === -1 ? "?" : "&";
+            var retryUrl = url + separator + "avstockRetry=" + Date.now();
+            var timeout = setTimeout(() => {
+                finish(new Error("Timed out loading " + url));
+            }, this.config.chartDependencyLoadTimeout);
+
+            var finish = (error) => {
+                if (done) {
+                    return;
+                }
+                done = true;
+                clearTimeout(timeout);
+                script.onload = null;
+                script.onerror = null;
+                if (error) {
+                    if (script.parentNode) {
+                        script.parentNode.removeChild(script);
+                    }
+                    reject(error);
+                } else {
+                    resolve();
+                }
+            };
+
+            script.async = false;
+            script.src = retryUrl;
+            script.onload = () => finish();
+            script.onerror = () => finish(new Error("Failed to load " + url));
+            document.head.appendChild(script);
+        });
+    },
+
+    scheduleChartDependencyRetry: function() {
+        if (this.chartDepsRetryTimer) {
+            return;
+        }
+
+        var delays = this.config.chartDependencyRetryDelays;
+        var delay = delays[Math.min(this.chartDepsRetryAttempt, delays.length - 1)];
+        this.chartDepsRetryAttempt++;
+        console.warn("[MMM-AVStock] chart_dependency_retry_scheduled in " + Math.round(delay / 1000) + "s");
+        this.chartDepsRetryTimer = setTimeout(() => {
+            this.chartDepsRetryTimer = null;
+            this.ensureChartDependencies();
+        }, delay);
+    },
+
 
     switchTable: function(page) {
         var tbl = document.getElementById("AVSTOCK_TABLE");
@@ -252,7 +389,7 @@ Module.register("MMM-AVStock", {
             if (this.config.showChart) {
                 tr.addEventListener("click", function () {
                     self.log("Clicked on " + self.config.symbols[i]);
-                    self.updateChart(self.stocks[self.config.symbols[i]]);
+                    self.updateChart(self.config.symbols[i]);
                 });
             }
             tbl.appendChild(tr);
@@ -475,8 +612,27 @@ Module.register("MMM-AVStock", {
         tl.className = "tagline";
         tl.style.width = (this.config.width == null) ? '100%' : this.config.width + 'px';
         tl.id = "AVSTOCK_TAGLINE";
-        tl.innerHTML = "Last quote: " + (moment(this.updateTime, "x").format(this.config.timeFormat) || "---")
+        tl.innerHTML = this.getTaglineText();
         return tl;
+    },
+
+    getTaglineText: function() {
+        var lastQuote = this.updateTime ? moment(this.updateTime, "x").format(this.config.timeFormat) : "---";
+        return "Last quote: " + lastQuote + (this.lastRefreshHadError ? " (update failed)" : "");
+    },
+
+    updateTagline: function() {
+        var tl = document.getElementById("AVSTOCK_TAGLINE");
+        if (!tl) {
+            return;
+        }
+
+        tl.innerHTML = this.getTaglineText();
+        if (this.lastRefreshHadError) {
+            tl.classList.add("stale");
+        } else {
+            tl.classList.remove("stale");
+        }
     },
 
 
@@ -484,28 +640,31 @@ Module.register("MMM-AVStock", {
         for (let i = 0; i< this.config.symbols.length; i++) {
             var stock = this.config.symbols[i];
             var item = document.getElementById(mode + "_stock_" + stock);
+            if (!item) {
+                continue;
+            }
             item.className = "stock_item stock " + this.getStockData(stock, "up") + " " + this.getStockData(stock, "profit"); ; 
             
             var symbol = document.getElementById(mode + "_symbol_" + stock);
-            symbol.innerHTML = this.getStockName(stock);
+            if (symbol) symbol.innerHTML = this.getStockName(stock);
 
             var price = document.getElementById(mode + "_price_" + stock);
-            price.innerHTML = this.getStockData(stock, "price");
+            if (price) price.innerHTML = this.getStockData(stock, "price");
             
             var changeP = document.getElementById(mode + "_changeP_" + stock);
-            changeP.innerHTML = this.getStockData(stock, "changeP");
+            if (changeP) changeP.innerHTML = this.getStockData(stock, "changeP");
             
             var change = document.getElementById(mode + "_change_" + stock);
-            change.innerHTML = this.getStockData(stock, "change");
+            if (change) change.innerHTML = this.getStockData(stock, "change");
             
             if (mode == "table") {
                 var prevClose = document.getElementById(mode + "_close_" + stock);
-                prevClose.innerHTML = this.getStockData(stock, "prevClose");
+                if (prevClose) prevClose.innerHTML = this.getStockData(stock, "prevClose");
             };
             
             if (mode != "ticker") {
                 var vol = document.getElementById(mode + "_volume_" + stock);
-                vol.innerHTML = this.getStockData(stock, "volume");
+                if (vol) vol.innerHTML = this.getStockData(stock, "volume");
                 
             } /*else {                
                 var item2 = document.getElementById(mode + "_stock_" + stock + "_2");
@@ -526,9 +685,10 @@ Module.register("MMM-AVStock", {
             
             if (this.config.showPerformance2Purchase) {
                 var perf2P = document.getElementById(mode + "_purchaseChange_" + stock);
-                perf2P.innerHTML = this.getStockData(stock, "perf2P");
+                if (perf2P) perf2P.innerHTML = this.getStockData(stock, "perf2P");
             }
         }
+        this.updateTagline();
     },
     
     
@@ -543,19 +703,90 @@ Module.register("MMM-AVStock", {
     socketNotificationReceived: function(noti, payload) {
         this.log("Notification received: " + noti);
         if (noti == "UPDATE_STOCK") {
-            this.log(payload);
-            var symbol = payload.quotes.price.symbol;
-            this.stocks[symbol]["quotes"] = this.formatQuotes(payload.quotes);
-            this.stocks[symbol]["hist"] = this.formatOHLC(payload);
-            this.updateData(this.config.mode);
-            if (!this.loaded) { 
-                this.loaded = true;
-                this.log(this.name + " fully loaded...")
-                this.startChartChanger();
-            }
+            this.applyStockUpdate(payload);
+        } else if (noti == "STOCK_REFRESH_STATUS") {
+            this.lastRefreshHadError = !!payload.hadError;
+            this.lastRefreshCompletedAt = payload.completedAt || null;
+            this.updateTagline();
         }
         this.log("Stocks updated.");
         this.log(this.stocks);
+    },
+
+    applyStockUpdate: function(payload) {
+        this.log(payload);
+        var symbol = this.getPayloadSymbol(payload);
+        if (!symbol) {
+            console.error("[MMM-AVStock] Ignoring stock update without a symbol.");
+            this.lastRefreshHadError = true;
+            this.updateTagline();
+            return;
+        }
+
+        if (!this.stocks[symbol]) {
+            this.stocks[symbol] = {
+                quotes: {},
+                hist: {},
+                quoteError: null,
+                histError: null,
+                quoteUpdatedAt: null,
+                histUpdatedAt: null
+            };
+        }
+
+        var stock = this.stocks[symbol];
+        var errors = payload.errors || {};
+        var quoteOk = payload.quotes && payload.quotes.price && payload.quotes.price.symbol;
+        var historicalOk = payload.historical && Array.isArray(payload.historical.quotes) && payload.historical.quotes.length > 0;
+
+        if (quoteOk) {
+            stock.quotes = this.formatQuotes(payload.quotes);
+            stock.quoteUpdatedAt = payload.updatedAt || new Date().toISOString();
+            stock.quoteError = null;
+        } else if (errors.quote) {
+            stock.quoteError = errors.quote;
+            this.lastRefreshHadError = true;
+            console.warn("[MMM-AVStock] Keeping stale quote for " + symbol + ": " + errors.quote.message);
+        }
+
+        if (historicalOk) {
+            var formatted = this.formatOHLC(payload);
+            if (this.hasUsableSeries(formatted)) {
+                stock.hist = formatted;
+                stock.histUpdatedAt = payload.updatedAt || new Date().toISOString();
+                stock.histError = null;
+            } else {
+                stock.histError = { message: "Historical data did not contain usable chart points." };
+                this.lastRefreshHadError = true;
+            }
+        } else if (errors.historical) {
+            stock.histError = errors.historical;
+            this.lastRefreshHadError = true;
+            console.warn("[MMM-AVStock] Keeping stale chart data for " + symbol + ": " + errors.historical.message);
+        }
+
+        this.updateData(this.config.mode);
+        if (!this.loaded && quoteOk) {
+            this.loaded = true;
+            this.log(this.name + " fully loaded...")
+            this.startChartChanger();
+        }
+    },
+
+    getPayloadSymbol: function(payload) {
+        if (payload.symbol) {
+            return payload.symbol;
+        }
+
+        if (payload.quotes && payload.quotes.price && payload.quotes.price.symbol) {
+            return payload.quotes.price.symbol;
+        }
+
+        if (payload.historical && payload.historical.meta && payload.historical.meta.symbol) {
+            return payload.historical.meta.symbol;
+        }
+
+        return null;
     },
 
 
@@ -679,36 +910,63 @@ Module.register("MMM-AVStock", {
         }
     },
     
+    hasUsableSeries: function(series) {
+        if (!series) {
+            return false;
+        }
+
+        if (this.config.chartType === "line") {
+            return Array.isArray(series.quotes) && series.quotes.length > 0;
+        }
+
+        return Array.isArray(series.ohlc) && series.ohlc.length > 0;
+    },
 
     updateChart: function(symbol) {
         this.log("Updating chart for " + symbol);
-        var series = this.stocks[symbol].hist
-        if (series["ohlc"]) {
+        if (!this.config.showChart) {
+            return false;
+        }
+
+        if (!this.hasChartDependencies()) {
+            this.ensureChartDependencies();
+            console.warn("[MMM-AVStock] Chart dependencies unavailable; keeping current chart.");
+            return false;
+        }
+
+        if (!this.stocks[symbol]) {
+            console.warn("[MMM-AVStock] No stock state for " + symbol + "; keeping current chart.");
+            return false;
+        }
+
+        var series = this.stocks[symbol].hist;
+        var quote = this.stocks[symbol].quotes;
+        if (this.hasUsableSeries(series) && quote && quote.symbol) {
             //update header
-            var quote = this.stocks[symbol].quotes;
             var head = document.getElementById("stockchart_head");
+            if (!head) {
+                return false;
+            }
             head.classList.remove("up","down","profit","loss");
-            head.classList.add(quote.up, quote.profit);
+            if (quote.up) {
+                head.classList.add(quote.up);
+            }
+            if (quote.profit) {
+                head.classList.add(quote.profit);
+            }
             var symbolTag = document.getElementById("stockchart_symbol");
-            symbolTag.innerHTML = this.getStockName(symbol);
+            if (symbolTag) symbolTag.innerHTML = this.getStockName(symbol);
             var priceTag = document.getElementById("stockchart_price");
-            priceTag.innerHTML = quote.price;
+            if (priceTag) priceTag.innerHTML = quote.price;
             var changePTag = document.getElementById("stockchart_changeP");
-            changePTag.innerHTML = quote.changeP;
+            if (changePTag) changePTag.innerHTML = quote.changeP;
 
-            // Destroy existing chart if it exists
-            if (this.chart) {
-                this.chart.destroy();
-                this.chart = null;
-            }
-
-            // Get the canvas element, create if doesn't exist
             var chartContainer = document.getElementById('AVSTOCK_CHART');
-            var canvas = chartContainer.querySelector('canvas');
-            if (!canvas) {
-                canvas = document.createElement('canvas');
-                chartContainer.appendChild(canvas);
+            if (!chartContainer) {
+                return false;
             }
+            var oldCanvas = chartContainer.querySelector('canvas');
+            var canvas = document.createElement('canvas');
 
             // Format data for Chart.js
             var chartData = this.formatDataForChartJS(series, symbol);
@@ -919,12 +1177,32 @@ Module.register("MMM-AVStock", {
             }
 
             // Create the chart
-            this.chart = new Chart(canvas, config);
+            try {
+                chartContainer.appendChild(canvas);
+                var newChart = new Chart(canvas, config);
+                if (this.chart) {
+                    this.chart.destroy();
+                }
+                if (oldCanvas && oldCanvas.parentNode) {
+                    oldCanvas.parentNode.removeChild(oldCanvas);
+                }
+                this.chart = newChart;
+            } catch (error) {
+                if (canvas.parentNode) {
+                    canvas.parentNode.removeChild(canvas);
+                }
+                console.error("[MMM-AVStock] Chart render failed for " + symbol + ": " + error.message);
+                this.chartDepsReady = false;
+                this.forceChartDependencyReload = true;
+                this.scheduleChartDependencyRetry();
+                return false;
+            }
 
-            var tl = document.getElementById("AVSTOCK_TAGLINE");
-            tl.innerHTML = "Last quote: " + moment(quote.requestTime, "x").format("MM-DD HH:mm");
+            this.updateTagline();
+            return true;
         } else {
-            console.error("Not enough data to update chart!");
+            console.warn("[MMM-AVStock] Not enough data to update chart for " + symbol + "; keeping current chart.");
+            return false;
         }
     },
 
