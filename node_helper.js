@@ -1,11 +1,11 @@
 const YahooFinance = require('yahoo-finance2').default;
-const yfinance2 = new YahooFinance({ suppressNotices: ['yahooSurvey', 'ripHistorical'] });
 const moment = require('moment');
 
 var NodeHelper = require("node_helper")
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 30000;
 const RATE_LIMIT_RETRY_DELAY_MS = 10000;
+const CLIENT_RESET_FAILURE_CYCLES = 2;
 
 
 module.exports = NodeHelper.create({
@@ -15,8 +15,14 @@ module.exports = NodeHelper.create({
         this.stocks = {};
         this.isRunning = false;
         this.pendingRefresh = false;
+        this.yahooFinance = this.createYahooClient();
+        this.failedQuoteCycles = 0;
     },
 
+
+    createYahooClient: function() {
+        return new YahooFinance({ suppressNotices: ['yahooSurvey', 'ripHistorical'] });
+    },
 
     socketNotificationReceived: function(noti, payload) {
         if (noti == "INIT" && !this.config) {
@@ -52,6 +58,9 @@ module.exports = NodeHelper.create({
     callAPI: async function(cfg) {
         var refreshStartedAt = new Date().toISOString();
         var refreshHadError = false;
+        var quoteSuccesses = 0;
+        var quoteFailures = 0;
+        var rateLimitFailures = 0;
 
         for (var i = 0; i < cfg.symbols.length; i++) {
             var symbol = cfg.symbols[i];
@@ -71,20 +80,23 @@ module.exports = NodeHelper.create({
             }
             
             var quoteResult = await this.fetchWithRetry("quote", symbol, cfg, () => {
-                return yfinance2.quoteSummary(symbol, {modules: ['price']});
+                return this.yahooFinance.quoteSummary(symbol, {modules: ['price']});
             });
             if (quoteResult.ok) {
                 stock.quotes = quoteResult.data;
+                quoteSuccesses++;
             } else {
                 stock.errors.quote = quoteResult.error;
                 refreshHadError = true;
+                quoteFailures++;
+                if (this.isRateLimit(quoteResult.error)) rateLimitFailures++;
             }
             
             // Add small delay between quote and historical calls
             await this.delay(500);
             
             var historicalResult = await this.fetchWithRetry("historical", symbol, cfg, () => {
-                return yfinance2.chart(symbol, {
+                return this.yahooFinance.chart(symbol, {
                     period1: moment().subtract(cfg.chartDays, 'days').toDate(),
                     period2: new Date(),
                     interval: '1d'
@@ -105,6 +117,21 @@ module.exports = NodeHelper.create({
             startedAt: refreshStartedAt,
             completedAt: new Date().toISOString()
         });
+
+        console.log('[MMM-AVStock] Refresh completed: quotes=' + quoteSuccesses + '/' + cfg.symbols.length + ', failures=' + quoteFailures + ', hadError=' + refreshHadError);
+
+        if (quoteSuccesses > 0) {
+            this.failedQuoteCycles = 0;
+        } else if (quoteFailures > 0 && rateLimitFailures !== quoteFailures) {
+            this.failedQuoteCycles++;
+            if (this.failedQuoteCycles >= CLIENT_RESET_FAILURE_CYCLES) {
+                this.yahooFinance = this.createYahooClient();
+                this.failedQuoteCycles = 0;
+                console.warn('[MMM-AVStock] Recreated Yahoo client after consecutive refreshes without quotes.');
+            }
+        } else {
+            this.failedQuoteCycles = 0;
+        }
     },
 
     fetchWithRetry: async function(operation, symbol, cfg, fetcher) {

@@ -617,6 +617,9 @@ Module.register("MMM-AVStock", {
     },
 
     getTaglineText: function() {
+        if (!this.updateTime) {
+            return this.lastRefreshHadError ? 'Quotes unavailable (retrying)' : 'Loading quotes...';
+        }
         var lastQuote = this.updateTime ? moment(this.updateTime, "x").format(this.config.timeFormat) : "---";
         return "Last quote: " + lastQuote + (this.lastRefreshHadError ? " (update failed)" : "");
     },
